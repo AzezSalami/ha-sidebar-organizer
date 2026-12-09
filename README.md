@@ -50,6 +50,23 @@ Copy `custom_components/sidebar_groups` into your Home Assistant
 3. Drag items into the group, or pick the group from the menu next to an item.
 4. Click **Save**.
 
+### Shortcuts
+
+Shortcuts are sidebar items that link to any page, not just a panel: an app
+(add-on), a settings page, a single dashboard view, or another website.
+
+1. Open the editor and scroll to **Shortcuts**.
+2. Click **Add shortcut** and fill in a name, an icon and the address, or
+   click **Add this page** to turn the page you're on into a shortcut.
+3. The shortcut shows up under **Ungrouped**. Drag it into a group like any
+   other item, then click **Save**.
+
+The address can be a path inside Home Assistant, such as
+`/hassio/ingress/core_configurator` or `/config/integrations` (open the page
+and copy everything after your HA address), or a full `http(s)://` link. Tick
+**New tab** to open it in a new browser tab. A shortcut is highlighted while
+you're on its page.
+
 Admins see **My sidebar** and **Default for everyone** at the top of the
 editor. **Use default layout** removes your own layout so the shared default
 applies again.
@@ -86,17 +103,28 @@ A layout looks like this:
 {
   "version": 1,
   "ungrouped": "top",
+  "shortcuts": [
+    {
+      "id": "shortcut:a8f3k2q",
+      "name": "File editor",
+      "icon": "mdi:file-document-edit",
+      "url": "/hassio/ingress/core_configurator",
+      "new_tab": false
+    }
+  ],
   "groups": [
     {
       "id": "gk2x9a1",
       "name": "Admin",
       "icon": "mdi:shield-account",
       "collapsed": true,
-      "items": ["hacs", "developer-tools"]
+      "items": ["hacs", "developer-tools", "shortcut:a8f3k2q"]
     }
   ]
 }
 ```
+
+Group items are panel URL paths, or a shortcut's `id`.
 
 ## Uninstall
 

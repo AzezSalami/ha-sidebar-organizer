@@ -12,7 +12,7 @@
  * Which groups are open is remembered per device in localStorage.
  */
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const DATA_KEY = "sidebar_groups";
 const OPEN_KEY = "sidebar-groups:open";
 const FIXED_PANELS = ["profile", "config", "notfound"];
@@ -46,20 +46,82 @@ const esc = (s) =>
 
 const newId = () => "g" + Math.random().toString(36).slice(2, 9);
 
+// Shortcut ids can't clash with panel url_paths, which never contain ":".
+const SHORTCUT_PREFIX = "shortcut:";
+const DEFAULT_SHORTCUT_ICON = "mdi:link-variant";
+const newShortcutId = () => SHORTCUT_PREFIX + Math.random().toString(36).slice(2, 9);
+const isShortcutId = (id) => typeof id === "string" && id.startsWith(SHORTCUT_PREFIX);
+
+/**
+ * Cleans up a shortcut target. Returns "/path?query#hash" for pages inside
+ * Home Assistant, an absolute http(s) URL for anything else, or "" when the
+ * value can't be used (empty, or a scheme such as javascript:).
+ */
+const normalizeShortcutUrl = (value) => {
+  let s = String(value ?? "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("/")) s = "/" + s;
+  let url;
+  try {
+    url = new URL(s, window.location.origin);
+  } catch (e) {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  if (url.origin === window.location.origin) {
+    return url.pathname + url.search + url.hash;
+  }
+  return url.href;
+};
+
+const isExternalUrl = (url) => /^https?:\/\//i.test(url);
+
+const trimSlash = (p) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+
+/** True when the current page is the one an internal shortcut points at. */
+const shortcutMatchesLocation = (url) => {
+  if (!url || isExternalUrl(url)) return false;
+  const target = new URL(url, window.location.origin);
+  if (trimSlash(target.pathname) !== trimSlash(window.location.pathname)) return false;
+  return !target.search || target.search === window.location.search;
+};
+
 const isTouch = () => window.matchMedia("(pointer: coarse)").matches;
 
 /* ------------------------------------------------------------------------ */
 /* Layout model                                                             */
 /* ------------------------------------------------------------------------ */
 
+const normalizeShortcuts = (list) => {
+  const ids = new Set();
+  return (Array.isArray(list) ? list : [])
+    .filter((s) => s && typeof s === "object")
+    .map((s) => {
+      let id = isShortcutId(s.id) && s.id.length > SHORTCUT_PREFIX.length ? s.id : newShortcutId();
+      while (ids.has(id)) id = newShortcutId();
+      ids.add(id);
+      return {
+        id,
+        name: typeof s.name === "string" && s.name.trim() ? s.name : "Shortcut",
+        icon: typeof s.icon === "string" && s.icon ? s.icon : DEFAULT_SHORTCUT_ICON,
+        url: normalizeShortcutUrl(s.url),
+        new_tab: Boolean(s.new_tab),
+      };
+    })
+    .filter((s) => s.url);
+};
+
 const normalizeLayout = (value) => {
   if (!value || typeof value !== "object" || !Array.isArray(value.groups)) {
     return null;
   }
   const seen = new Set();
+  const shortcuts = normalizeShortcuts(value.shortcuts);
+  const shortcutIds = new Set(shortcuts.map((s) => s.id));
   return {
     version: 1,
     ungrouped: value.ungrouped === "bottom" ? "bottom" : "top",
+    shortcuts,
     groups: value.groups
       .filter((g) => g && typeof g === "object")
       .map((g) => ({
@@ -70,6 +132,8 @@ const normalizeLayout = (value) => {
         // A panel may only live in one group; the first one wins.
         items: (Array.isArray(g.items) ? g.items : []).filter((id) => {
           if (typeof id !== "string" || seen.has(id)) return false;
+          // Drop references to shortcuts that no longer exist.
+          if (isShortcutId(id) && !shortcutIds.has(id)) return false;
           seen.add(id);
           return true;
         }),
@@ -232,12 +296,39 @@ const SG = {
       id: p.url_path,
       title: hass.localize?.(`panel.${p.title}`) || p.title || p.url_path,
       icon: p.icon || BUILT_IN_ICONS[p.url_path] || "mdi:view-dashboard",
+      href: `/${p.url_path}`,
     }));
   },
 
-  /** Splits visible panels into rendered sections according to the layout. */
+  /** A layout's shortcuts in the same shape as panels. */
+  shortcutItems(layout = this.layout) {
+    return (layout?.shortcuts || []).map((s) => ({
+      id: s.id,
+      title: s.name,
+      icon: s.icon || DEFAULT_SHORTCUT_ICON,
+      href: s.url,
+      shortcut: true,
+      newTab: Boolean(s.new_tab),
+    }));
+  },
+
+  /** Everything that can be placed in the sidebar: panels, then shortcuts. */
+  allItems(layout = this.layout) {
+    return [...this.visiblePanels(), ...this.shortcutItems(layout)];
+  },
+
+  /**
+   * Id of the item to highlight. A shortcut pointing at the exact page shown
+   * wins over the panel that page belongs to.
+   */
+  selectedId(layout = this.layout) {
+    const match = (layout?.shortcuts || []).find((s) => shortcutMatchesLocation(s.url));
+    return match ? match.id : this.hass?.panelUrl;
+  },
+
+  /** Splits visible items into rendered sections according to the layout. */
   sections(layout = this.layout) {
-    const panels = this.visiblePanels();
+    const panels = this.allItems(layout);
     const byId = new Map(panels.map((p) => [p.id, p]));
     if (!layout) return [{ type: "items", items: panels }];
 
@@ -499,8 +590,7 @@ class SidebarGroupsNav extends HTMLElement {
     this.toggleAttribute("expanded", expanded);
     this.toggleAttribute("narrow", narrow);
 
-    const hass = SG.hass;
-    const selected = hass.panelUrl;
+    const selected = SG.selectedId();
     if (selected !== this._lastPanel) {
       this._lastPanel = selected;
       this._userClosed.clear();
@@ -521,9 +611,14 @@ class SidebarGroupsNav extends HTMLElement {
   }
 
   _renderItem(p, selected, tooltips, extraClass = "") {
-    const id = `sg-panel-${p.id}`;
+    const id = `sg-panel-${p.id.replace(/[^\w-]/g, "_")}`;
+    // New-tab shortcuts get no href: the click handler opens them instead,
+    // so Home Assistant's own link handling never navigates this tab.
+    const link = p.newTab
+      ? `data-open-url="${esc(p.href)}"`
+      : `href="${esc(p.href)}"`;
     return `
-      <ha-list-item-button href="/${esc(p.id)}" id="${esc(id)}"
+      <ha-list-item-button ${link} id="${esc(id)}"
         class="${p.id === selected ? "selected" : ""} ${extraClass}"
         data-panel="${esc(p.id)}">
         <ha-icon slot="start" icon="${esc(p.icon)}"></ha-icon>
@@ -573,9 +668,14 @@ class SidebarGroupsNav extends HTMLElement {
   }
 
   _onClick(ev) {
-    const header = ev
-      .composedPath()
-      .find((n) => n.classList?.contains("group-header"));
+    const path = ev.composedPath();
+    const opener = path.find((n) => n.dataset?.openUrl);
+    if (opener) {
+      ev.preventDefault();
+      window.open(opener.dataset.openUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    const header = path.find((n) => n.classList?.contains("group-header"));
     if (!header) return;
     ev.preventDefault();
     const groupEl = header.closest(".group");
@@ -637,7 +737,7 @@ class SidebarGroupsFlyout extends HTMLElement {
   }
 
   _show(anchor, group, items) {
-    const selected = SG.hass?.panelUrl;
+    const selected = SG.selectedId();
     this.shadowRoot.innerHTML = `
       <style>
         :host {
@@ -690,7 +790,8 @@ class SidebarGroupsFlyout extends HTMLElement {
       <div class="title">${esc(group.name)}</div>
       ${items
         .map(
-          (p) => `<a href="/${esc(p.id)}" class="${p.id === selected ? "selected" : ""}">
+          (p) => `<a href="${esc(p.href)}" class="${p.id === selected ? "selected" : ""}"
+            ${p.newTab ? `target="_blank" rel="noopener noreferrer"` : ""}>
             <ha-icon icon="${esc(p.icon)}"></ha-icon><span>${esc(p.title)}</span></a>`
         )
         .join("")}`;
@@ -813,6 +914,22 @@ const EDITOR_STYLES = `
   .row.drop-before::before { top: -1px; }
   .row.drop-after::after { bottom: -1px; }
   .loose-head { font-weight: 600; flex: 1; padding: 6px 0; }
+  .badge {
+    font-size: 11px; color: var(--secondary-text-color);
+    border: 1px solid var(--divider-color); border-radius: 999px;
+    padding: 1px 6px; flex-shrink: 0;
+  }
+  .shortcut-hint { margin: 8px 12px 4px; }
+  .shortcut { padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--divider-color); display: flex; flex-direction: column; gap: 6px; }
+  .shortcut-line { display: flex; gap: 8px; align-items: center; }
+  .shortcut-line .icon-field { flex: 0 1 170px; display: flex; align-items: center; gap: 6px; }
+  .shortcut-line .icon-field ha-icon { color: var(--secondary-text-color); }
+  .shortcut-line .name { flex: 1 1 140px; }
+  .shortcut-line input[data-sfield="url"] { flex: 1; font-family: var(--ha-font-family-code, monospace); font-size: 13px; }
+  .shortcut-line input.invalid { border-color: var(--error-color, #db4437); }
+  .newtab { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--secondary-text-color); white-space: nowrap; }
+  .shortcut-actions { display: flex; gap: 8px; padding: 8px 12px 12px; flex-wrap: wrap; }
+  .shortcut-actions button { flex: 1; border-style: dashed; }
   .error { color: var(--error-color, #db4437); font-size: 13px; }
   @media (max-width: 480px) {
     .body { padding: 4px 12px 12px; }
@@ -844,17 +961,31 @@ class SidebarGroupsEditor extends HTMLElement {
       this._scope === "system" ? SG.systemLayout : SG.userLayout || SG.systemLayout;
     const layout = source
       ? JSON.parse(JSON.stringify(source))
-      : { version: 1, ungrouped: "top", groups: [] };
-    this._panels = SG.visiblePanels();
-    this._byId = new Map(this._panels.map((p) => [p.id, p]));
+      : { version: 1, ungrouped: "top", shortcuts: [], groups: [] };
+    layout.shortcuts = layout.shortcuts || [];
+    this._layout = layout;
+    this._visiblePanels = SG.visiblePanels();
+    this._refreshItems();
     // Panels that exist but aren't visible right now (hidden in HA's own
     // sidebar settings, or admin-only): keep them where they were on save.
     this._kept = new Map(
-      layout.groups.map((g) => [g.id, g.items.filter((id) => !this._byId.has(id))])
+      layout.groups.map((g) => [
+        g.id,
+        g.items.filter((id) => !this._byId.has(id) && !isShortcutId(id)),
+      ])
     );
     layout.groups.forEach((g) => (g.items = g.items.filter((id) => this._byId.has(id))));
-    this._layout = layout;
     this._dirty = false;
+  }
+
+  /** Rebuilds the item list after shortcuts are added, removed or renamed. */
+  _refreshItems() {
+    this._panels = [...this._visiblePanels, ...SG.shortcutItems(this._layout)];
+    this._byId = new Map(this._panels.map((p) => [p.id, p]));
+  }
+
+  _shortcut(id) {
+    return this._layout.shortcuts.find((s) => s.id === id);
   }
 
   _loose() {
@@ -867,6 +998,7 @@ class SidebarGroupsEditor extends HTMLElement {
   }
 
   _render() {
+    this._refreshItems();
     const L = this._layout;
     const groups = L.groups;
     const scopeNote =
@@ -891,7 +1023,8 @@ class SidebarGroupsEditor extends HTMLElement {
         <div class="row" draggable="true" data-id="${esc(id)}" data-group="${esc(groupId)}">
           <span class="handle" title="Drag to move"><ha-icon icon="mdi:drag-vertical"></ha-icon></span>
           <ha-icon class="panel-icon" icon="${esc(p.icon)}"></ha-icon>
-          <span class="title">${esc(p.title)}</span>
+          <span class="title" ${p.shortcut ? `title="${esc(p.href)}"` : ""}>${esc(p.title)}</span>
+          ${p.shortcut ? `<span class="badge">Shortcut</span>` : ""}
           <select data-action="move-to" aria-label="Move ${esc(p.title)} to">${moveOptions(groupId)}</select>
           ${
             groupId
@@ -943,6 +1076,39 @@ class SidebarGroupsEditor extends HTMLElement {
       )
       .join("");
 
+    const shortcutRows = L.shortcuts
+      .map(
+        (s) => `
+        <div class="shortcut" data-sid="${esc(s.id)}">
+          <div class="shortcut-line">
+            <span class="icon-field">
+              <ha-icon icon="${esc(s.icon || DEFAULT_SHORTCUT_ICON)}"></ha-icon>
+              <input type="text" data-sfield="icon" value="${esc(s.icon)}" placeholder="${DEFAULT_SHORTCUT_ICON}" aria-label="Shortcut icon">
+            </span>
+            <input type="text" class="name" data-sfield="name" value="${esc(s.name)}" placeholder="Name" aria-label="Shortcut name">
+            <button class="icon" data-action="shortcut-delete" aria-label="Delete shortcut"><ha-icon icon="mdi:delete-outline"></ha-icon></button>
+          </div>
+          <div class="shortcut-line">
+            <input type="text" data-sfield="url" value="${esc(s.url)}" placeholder="/hassio/ingress/core_configurator or https://…" aria-label="Shortcut address" spellcheck="false" autocapitalize="off">
+            <label class="newtab"><input type="checkbox" data-sfield="new_tab" ${s.new_tab ? "checked" : ""}> New tab</label>
+          </div>
+        </div>`
+      )
+      .join("");
+
+    const shortcutsCard = `
+      <div class="card">
+        <div class="card-head">
+          <span class="loose-head">Shortcuts</span>
+        </div>
+        <p class="hint shortcut-hint">Links to any page: an app, a settings page, a dashboard view or another website. They appear in the sidebar like other items, so you can put them into groups.</p>
+        ${shortcutRows || `<div class="empty">No shortcuts yet</div>`}
+        <div class="shortcut-actions">
+          <button data-action="shortcut-add"><ha-icon icon="mdi:plus" style="--mdc-icon-size:18px;vertical-align:-3px"></ha-icon> Add shortcut</button>
+          <button data-action="shortcut-add-current"><ha-icon icon="mdi:bookmark-plus-outline" style="--mdc-icon-size:18px;vertical-align:-3px"></ha-icon> Add this page</button>
+        </div>
+      </div>`;
+
     const resetLabel =
       this._scope === "system" ? "Clear default" : "Use default layout";
     const canReset =
@@ -969,6 +1135,8 @@ class SidebarGroupsEditor extends HTMLElement {
         ${groupCards}
         <button class="add" data-action="group-add"><ha-icon icon="mdi:plus" style="--mdc-icon-size:18px;vertical-align:-3px"></ha-icon> Add group</button>
         ${L.ungrouped === "bottom" ? `<div style="height:12px"></div>${looseCard}` : ""}
+        <div style="height:12px"></div>
+        ${shortcutsCard}
         ${this._error ? `<p class="error">${esc(this._error)}</p>` : ""}
       </div>
       <footer>
@@ -1069,6 +1237,37 @@ class SidebarGroupsEditor extends HTMLElement {
         groups.splice(groups.indexOf(g), 1);
         this._dirty = true;
         break;
+      case "shortcut-add":
+      case "shortcut-add-current": {
+        const current = action === "shortcut-add-current";
+        const panel = this._visiblePanels.find((p) => p.id === SG.hass.panelUrl);
+        const s = {
+          id: newShortcutId(),
+          name: current ? panel?.title || document.title || "Shortcut" : "New shortcut",
+          icon: current && panel ? panel.icon : DEFAULT_SHORTCUT_ICON,
+          url: current
+            ? window.location.pathname + window.location.search + window.location.hash
+            : "",
+          new_tab: false,
+        };
+        this._layout.shortcuts.push(s);
+        this._dirty = true;
+        this._render();
+        const el = this.shadowRoot.querySelector(`.shortcut[data-sid="${CSS.escape(s.id)}"]`);
+        el?.scrollIntoView({ block: "nearest" });
+        el?.querySelector(current ? "input.name" : 'input[data-sfield="url"]')?.focus();
+        if (current) el?.querySelector("input.name")?.select();
+        return;
+      }
+      case "shortcut-delete": {
+        const id = btn.closest(".shortcut").dataset.sid;
+        const s = this._shortcut(id);
+        if (!confirm(`Delete the shortcut "${s.name}"?`)) return;
+        this._layout.shortcuts.splice(this._layout.shortcuts.indexOf(s), 1);
+        groups.forEach((gr) => (gr.items = gr.items.filter((x) => x !== id)));
+        this._dirty = true;
+        break;
+      }
       case "item-up":
       case "item-down": {
         const list = this._listFor(row.dataset.group);
@@ -1082,9 +1281,22 @@ class SidebarGroupsEditor extends HTMLElement {
         if (!confirm(this._scope === "system" ? "Remove the default layout for everyone?" : "Remove your layout and use the default?")) return;
         await this._persist(null);
         return;
-      case "save":
+      case "save": {
+        const bad = this._layout.shortcuts.find((s) => !normalizeShortcutUrl(s.url));
+        if (bad) {
+          this._error = `"${bad.name || "Shortcut"}" needs an address: a path inside Home Assistant such as /config/integrations, or an http(s):// link.`;
+          this._render();
+          const input = this.shadowRoot.querySelector(
+            `.shortcut[data-sid="${CSS.escape(bad.id)}"] input[data-sfield="url"]`
+          );
+          input?.classList.add("invalid");
+          input?.scrollIntoView({ block: "nearest" });
+          input?.focus();
+          return;
+        }
         await this._persist(this._serialize());
         return;
+      }
       default:
         return;
     }
@@ -1105,11 +1317,38 @@ class SidebarGroupsEditor extends HTMLElement {
     } else if (t.dataset?.field === "collapsed") {
       this._group(t.closest(".card").dataset.gid).collapsed = t.checked;
       this._dirty = true;
+    } else if (t.dataset?.sfield === "new_tab") {
+      this._shortcut(t.closest(".shortcut").dataset.sid).new_tab = t.checked;
+      this._dirty = true;
+    }
+  }
+
+  /** Live edits to a shortcut, mirrored into its rows without a re-render. */
+  _onShortcutInput(t) {
+    const field = t.dataset.sfield;
+    if (field !== "name" && field !== "icon" && field !== "url") return;
+    const s = this._shortcut(t.closest(".shortcut").dataset.sid);
+    s[field] = t.value;
+    this._dirty = true;
+    const rows = this.shadowRoot.querySelectorAll(`.row[data-id="${CSS.escape(s.id)}"]`);
+    if (field === "icon") {
+      const icon = t.value || DEFAULT_SHORTCUT_ICON;
+      t.parentElement.querySelector("ha-icon").setAttribute("icon", icon);
+      rows.forEach((r) => r.querySelector("ha-icon.panel-icon").setAttribute("icon", icon));
+    } else if (field === "name") {
+      rows.forEach((r) => (r.querySelector(".title").textContent = t.value || "Shortcut"));
+    } else {
+      t.classList.remove("invalid");
+      rows.forEach((r) => r.querySelector(".title").setAttribute("title", t.value));
     }
   }
 
   _onInput(ev) {
     const t = ev.target;
+    if (t.dataset?.sfield) {
+      this._onShortcutInput(t);
+      return;
+    }
     const field = t.dataset?.field;
     if (field !== "name" && field !== "icon") return;
     const g = this._group(t.closest(".card").dataset.gid);
@@ -1192,6 +1431,13 @@ class SidebarGroupsEditor extends HTMLElement {
     return {
       version: 1,
       ungrouped: this._layout.ungrouped,
+      shortcuts: this._layout.shortcuts.map((s) => ({
+        id: s.id,
+        name: s.name.trim() || "Shortcut",
+        icon: s.icon.trim() || DEFAULT_SHORTCUT_ICON,
+        url: normalizeShortcutUrl(s.url),
+        new_tab: Boolean(s.new_tab),
+      })),
       groups: this._layout.groups.map((g) => ({
         id: g.id,
         name: g.name.trim() || "Group",
@@ -1261,6 +1507,11 @@ if (!customElements.get("sidebar-groups-nav")) {
     };
     connect(findSidebar());
   });
+
+  // Moving between pages of one panel doesn't update the sidebar, but a
+  // shortcut to one of those pages should still light up.
+  window.addEventListener("location-changed", () => SG.refresh());
+  window.addEventListener("popstate", () => SG.refresh());
 
   // eslint-disable-next-line no-console
   console.info(`%c SIDEBAR-GROUPS %c ${VERSION} `, "background:#03a9f4;color:#fff;font-weight:700", "");
