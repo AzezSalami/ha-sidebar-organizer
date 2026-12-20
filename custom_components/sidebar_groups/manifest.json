@@ -4,10 +4,10 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["frontend", "http"],
-  "documentation": "https://github.com/OWNER/ha-sidebar-groups",
+  "documentation": "https://github.com/AzezSalami/ha-sidebar-organizer",
   "integration_type": "service",
   "iot_class": "calculated",
-  "issue_tracker": "https://github.com/OWNER/ha-sidebar-groups/issues",
+  "issue_tracker": "https://github.com/AzezSalami/ha-sidebar-organizer/issues",
   "requirements": [],
   "single_config_entry": true,
   "version": "1.1.0"
