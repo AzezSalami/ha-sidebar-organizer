@@ -131,3 +131,11 @@ Group items are panel URL paths, or a shortcut's `id`.
 Remove the integration under **Settings → Devices & services**, then remove it
 in HACS and restart. Saved layouts stay in storage, so adding it back restores
 them.
+
+## Releasing
+
+Raise the version in `manifest.json`, `const.py` and
+`frontend/sidebar-groups.js` (all three must match), then push to `main`. The
+[release workflow](.github/workflows/release.yml) creates the tag and the
+GitHub release that HACS shows. Pushes that don't change the version don't
+create a release.

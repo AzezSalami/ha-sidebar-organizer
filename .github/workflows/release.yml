@@ -1,0 +1,56 @@
+# Publishes a GitHub release when the version in manifest.json has no release
+# yet. To release: raise the version in manifest.json, const.py and
+# sidebar-groups.js, then push to main.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # full history and tags, for the release notes
+
+      - name: Read and check the version
+        id: version
+        shell: bash
+        run: |
+          dir=custom_components/sidebar_groups
+          manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$dir/manifest.json")
+          const=$(sed -nE 's/^VERSION = "([^"]+)".*/\1/p' "$dir/const.py")
+          js=$(sed -nE 's/^const VERSION = "([^"]+)".*/\1/p' "$dir/frontend/sidebar-groups.js")
+          if [[ "$manifest" != "$const" || "$manifest" != "$js" ]]; then
+            echo "::error::Versions differ: manifest.json=$manifest const.py=$const sidebar-groups.js=$js"
+            exit 1
+          fi
+          if [[ ! "$manifest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version '$manifest' is not in the form 1.2.3"
+            exit 1
+          fi
+          echo "tag=v$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release if it is new
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released, nothing to do."
+            exit 0
+          fi
+          previous=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$TAG" 2>/dev/null || true)
+          git log --no-merges --format='- %s' "${previous:+$previous..}HEAD" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
